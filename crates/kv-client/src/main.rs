@@ -318,6 +318,49 @@ fn run_dgram_mode(args: &[String]) {
                 println!("{}", &out_s[info_pos..].trim());
             }
         }
+        "ha-primary" => {
+            let mut pipe = Vec::new();
+            pipe.extend_from_slice(&encode_resp(&["ROLE"]));
+            pipe.extend_from_slice(&encode_resp(&["SET", "ha:key", "replicated-over-raw-l2-88b5"]));
+            pipe.extend_from_slice(&encode_resp(&["INCR", "ha:counter"]));
+            pipe.extend_from_slice(&encode_resp(&["INCR", "ha:counter"]));
+            pipe.extend_from_slice(&encode_resp(&["INCR", "ha:counter"]));
+            pipe.extend_from_slice(&encode_resp(&["SET", "ha:temp", "delete-me"]));
+            pipe.extend_from_slice(&encode_resp(&["DEL", "ha:temp"]));
+            pipe.extend_from_slice(&encode_resp(&["INFO"]));
+            let out = dgram_exchange(&mut nic, &mut iface, guest_ip, port, 43001, &pipe, 8);
+            let out_s = String::from_utf8_lossy(&out);
+            assert!(out_s.contains("$7\r\nprimary\r\n"), "expected primary role: {out_s}");
+            assert!(out_s.contains(":1\r\n:2\r\n:3\r\n"), "expected INCR 1..3: {out_s}");
+            assert!(out_s.contains("l2_attached:true"), "missing l2_attached:true on primary");
+            assert!(out_s.contains("l2_tx_frames:6"), "expected 6 L2 TX frames on primary: {out_s}");
+            println!("[ha-primary] wrote 6 mutations -> broadcast over raw L2 EtherType 0x88B5 (MTU 9000)");
+        }
+        "ha-replica" => {
+            let mut pipe = Vec::new();
+            pipe.extend_from_slice(&encode_resp(&["ROLE"]));
+            pipe.extend_from_slice(&encode_resp(&["MGET", "ha:key", "ha:counter", "ha:temp"]));
+            pipe.extend_from_slice(&encode_resp(&["SET", "blocked", "nope"]));
+            pipe.extend_from_slice(&encode_resp(&["INFO"]));
+            let out = dgram_exchange(&mut nic, &mut iface, guest_ip, port, 43002, &pipe, 4);
+            let out_s = String::from_utf8_lossy(&out);
+            assert!(out_s.contains("$7\r\nreplica\r\n"), "expected replica role: {out_s}");
+            assert!(
+                out_s.contains("$27\r\nreplicated-over-raw-l2-88b5\r\n$1\r\n3\r\n$-1\r\n"),
+                "L2 replication mismatch on replica: {out_s}"
+            );
+            assert!(out_s.contains("-READONLY"), "replica must reject direct writes: {out_s}");
+            assert!(out_s.contains("l2_attached:true"), "missing l2_attached:true on replica");
+            assert!(out_s.contains("l2_replicated_ops:6"), "expected 6 replicated ops on replica: {out_s}");
+            println!("[ha-replica] LIVE RAW L2 (0x88B5) REPLICATION VERIFIED ON STANDBY VM:");
+            println!("  ha:key     = replicated-over-raw-l2-88b5");
+            println!("  ha:counter = 3");
+            println!("  ha:temp    = nil (DEL replicated)");
+            println!("  write guard= -READONLY");
+            if let Some(info_pos) = out_s.find("# Replication") {
+                println!("{}", &out_s[info_pos..].trim());
+            }
+        }
         other => panic!("unknown phase: {other}"),
     }
 }

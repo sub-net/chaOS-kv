@@ -2,13 +2,11 @@
 #![no_main]
 
 //! `chaOS-kv`: Ring-0 IPv6 RESP2 (Redis-compatible) in-memory and NVDIMM-persistent
-//! key-value store running on `chaOS`.
+//! key-value store running on `chaOS`, with optional zero-IP raw Layer-2 Ethernet
+//! (`0x88B5`, MTU 9000) primary -> replica WAL streaming on NIC1.
 //!
-//! - Direct PVH boot (`--features pvh`, ~55 ms cold boot, 1 GiB huge pages) accepts
-//!   runtime network config via `-append "ip=2001:db8:100::20/64 port=6379 gw=2001:db8:100::1"`.
-//! - UEFI boot (`--features uefi`, default) accepts optional compile-time `CHAOS_KV_CMDLINE`.
-//! - If an ACPI NFIT persistent NVDIMM aperture is attached, every write is appended to a
-//!   CRC32-protected WAL and replayed automatically across cold VM reboots.
+//! Example PVH `-append`:
+//! `ip=2001:db8:100::20/64 port=6379 gw=2001:db8:100::1 role=primary cluster=1`
 
 extern crate alloc;
 
@@ -21,8 +19,8 @@ use chaos::ipv6::smoltcp::socket::tcp::{self, State as TcpState};
 use chaos::ipv6::smoltcp::wire::Ipv6Address;
 use chaos::{BootContext, Module, kprintln};
 use kv_engine::{
-    ExecAction, KvStore, NvdimmWal, ParseResult, ServerInfo, exec_command, parse_cmdline,
-    parse_command,
+    ExecAction, KvStore, MSG_REPL_OP, NvdimmWal, ParseResult, Role, ServerInfo, apply_repl_payload,
+    exec_command, parse_cmdline, parse_command,
 };
 
 const MAX_CONNS: usize = 16;
@@ -96,6 +94,7 @@ impl Module for ChaosKvModule {
             kprintln!("[kv]   no virtio-net-pci device attached; halting.");
             chaos::halt();
         };
+        let mut l2 = ctx.l2.take();
 
         net.add_ipv6_cidr(ipv6, net_cfg.prefix_len);
         if let Some(gw) = net_cfg.gateway {
@@ -125,26 +124,51 @@ impl Module for ChaosKvModule {
         }
 
         let ip_mtu = net.ip_mtu();
+        let l2_mtu = l2.as_ref().map_or(0, |f| f.ip_mtu());
         kprintln!(
-            "[kv]   READY mode={} listen=[{}]:{}/{} mtu={} conns={} nvdimm={} keys={} boot_us={}",
+            "[kv]   READY mode={} role={} cluster={} listen=[{}]:{}/{} mtu={} conns={} nvdimm={} l2={} (l2_mtu={}) keys={} boot_us={}",
             boot_mode,
+            net_cfg.role.as_str(),
+            net_cfg.cluster_id,
             ipv6_str,
             net_cfg.port,
             net_cfg.prefix_len,
             ip_mtu,
             MAX_CONNS,
             wal.is_some(),
+            l2.is_some(),
+            l2_mtu,
             store.len(),
             chaos::time::now_ns() / 1_000,
         );
 
         let mut ops_total = 0u64;
+        let mut l2_replicated_ops = 0u64;
+        let mut last_repl_seq = 0u64;
         let mut last_sweep_ms = now_ms();
         let mut tmp_rx = [0u8; 8192];
+        let mut repl_queue: Vec<Vec<u8>> = Vec::with_capacity(16);
 
         loop {
             let _ = net.poll(&mut sockets);
             let t_ms = now_ms();
+
+            // Poll raw Layer-2 Ethernet fabric (0x88B5) on NIC1.
+            if let Some(ref mut fabric) = l2 {
+                let cluster_id = net_cfg.cluster_id;
+                let role = net_cfg.role;
+                fabric.poll_recv(|frame| {
+                    if role == Role::Replica
+                        && frame.cluster_id == cluster_id
+                        && frame.msg_type == MSG_REPL_OP
+                        && frame.seq > last_repl_seq
+                        && apply_repl_payload(frame.payload, &mut store, wal.as_mut(), t_ms)
+                    {
+                        last_repl_seq = frame.seq;
+                        l2_replicated_ops = l2_replicated_ops.saturating_add(1);
+                    }
+                });
+            }
 
             if t_ms.saturating_sub(last_sweep_ms) >= 1_000 {
                 let _ = store.sweep_expired(t_ms);
@@ -196,9 +220,15 @@ impl Module for ChaosKvModule {
                         match parse_command(&c.rx_buf[consumed_total..]) {
                             ParseResult::Command { args, consumed } => {
                                 ops_total += 1;
+                                let (l2_attached, l2_tx_frames, l2_rx_frames) = match l2.as_ref() {
+                                    Some(f) => (true, f.tx_frames(), f.rx_frames()),
+                                    None => (false, 0, 0),
+                                };
                                 let info = ServerInfo {
                                     version: Self::VERSION,
                                     boot_mode,
+                                    role: net_cfg.role,
+                                    cluster_id: net_cfg.cluster_id,
                                     uptime_ms: t_ms,
                                     ip_mtu,
                                     ipv6_str: &ipv6_str,
@@ -208,7 +238,13 @@ impl Module for ChaosKvModule {
                                     nvdimm_replayed_ops,
                                     heap_used_bytes,
                                     heap_free_bytes,
+                                    l2_attached,
+                                    l2_mtu,
+                                    l2_tx_frames,
+                                    l2_rx_frames,
+                                    l2_replicated_ops,
                                 };
+                                repl_queue.clear();
                                 let act = exec_command(
                                     &mut store,
                                     wal.as_mut(),
@@ -216,7 +252,21 @@ impl Module for ChaosKvModule {
                                     t_ms,
                                     &info,
                                     &mut c.tx_buf,
+                                    &mut repl_queue,
                                 );
+                                // Primary broadcasts mutations immediately over raw L2 0x88B5.
+                                if net_cfg.role == Role::Primary
+                                    && let Some(ref mut fabric) = l2
+                                {
+                                    for pkt in &repl_queue {
+                                        if fabric
+                                            .broadcast(net_cfg.cluster_id, MSG_REPL_OP, pkt)
+                                            .is_some()
+                                        {
+                                            l2_replicated_ops = l2_replicated_ops.saturating_add(1);
+                                        }
+                                    }
+                                }
                                 consumed_total += consumed;
                                 if act == ExecAction::Quit {
                                     c.closing = true;

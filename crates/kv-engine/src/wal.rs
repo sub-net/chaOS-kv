@@ -19,9 +19,14 @@
 //!   - `val: [u8; val_len]`
 //!   - `crc32: u32` (LE, CRC32 over all preceding record bytes)
 
+use alloc::vec;
+use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
 use crate::store::{KvStore, SetMode};
+
+/// `chaOS` raw Layer-2 fabric (`0x88B5`) message type for replicated KV WAL operations.
+pub const MSG_REPL_OP: u8 = 1;
 
 const WAL_MAGIC: [u8; 8] = *b"CHKVWAL1";
 const WAL_VERSION: u32 = 1;
@@ -292,6 +297,73 @@ fn persist_barrier() {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::asm!("sfence", options(nostack, preserves_flags));
+    }
+}
+
+/// Encode a single `SET` WAL mutation for raw Layer-2 Ethernet (`0x88B5`) replication.
+pub fn encode_repl_set(key: &[u8], val: &[u8], ttl_ms: Option<u64>) -> Option<Vec<u8>> {
+    if key.len() > u16::MAX as usize || val.len() > u32::MAX as usize {
+        return None;
+    }
+    let sz = record_size(key.len(), val.len(), ttl_ms.is_some());
+    let mut buf = vec![0u8; sz];
+    encode_record(&mut buf, OP_SET, ttl_ms, key, val);
+    Some(buf)
+}
+
+/// Encode a single `DEL` WAL mutation for raw Layer-2 Ethernet (`0x88B5`) replication.
+pub fn encode_repl_del(key: &[u8]) -> Option<Vec<u8>> {
+    if key.len() > u16::MAX as usize {
+        return None;
+    }
+    let sz = record_size(key.len(), 0, false);
+    let mut buf = vec![0u8; sz];
+    encode_record(&mut buf, OP_DEL, None, key, &[]);
+    Some(buf)
+}
+
+/// Encode a `FLUSHDB` WAL mutation for raw Layer-2 Ethernet (`0x88B5`) replication.
+pub fn encode_repl_flush() -> Vec<u8> {
+    let sz = record_size(0, 0, false);
+    let mut buf = vec![0u8; sz];
+    encode_record(&mut buf, OP_FLUSH, None, &[], &[]);
+    buf
+}
+
+/// Decode and apply one replicated WAL record received over raw Layer-2 Ethernet (`0x88B5`),
+/// updating both `store` and the replica's local NVDIMM WAL if attached.
+pub fn apply_repl_payload(
+    payload: &[u8],
+    store: &mut KvStore,
+    mut wal: Option<&mut NvdimmWal<'_>>,
+    now_ms: u64,
+) -> bool {
+    let Some((_len, op, ttl_ms, key, val)) = decode_record(payload) else {
+        return false;
+    };
+    match op {
+        OP_SET => {
+            store.set(key.to_vec(), val.to_vec(), ttl_ms, SetMode::Always, now_ms);
+            if let Some(w) = wal.as_deref_mut() {
+                let _ = w.log_set(store, key, val, ttl_ms, now_ms);
+            }
+            true
+        }
+        OP_DEL => {
+            store.del(key, now_ms);
+            if let Some(w) = wal.as_deref_mut() {
+                let _ = w.log_del(store, key, now_ms);
+            }
+            true
+        }
+        OP_FLUSH => {
+            store.flush();
+            if let Some(w) = wal.as_deref_mut() {
+                w.log_flush();
+            }
+            true
+        }
+        _ => false,
     }
 }
 

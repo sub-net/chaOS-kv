@@ -37,6 +37,9 @@ jobs:
       - name: Run live 2-boot QEMU PVH proof (IPv6 MTU 9000 RESP2 + cold-reboot NVDIMM WAL)
         run: ./scripts/qemu-kv-proof.sh
 
+      - name: Run live Dual-VM QEMU PVH proof (Raw Layer-2 Ethernet 0x88B5 primary -> replica WAL streaming)
+        run: ./scripts/qemu-kv-l2-ha-proof.sh
+
       - name: Build release BOOTX64.EFI, PVH ELF, 68 MiB GPT ESP image, and static kv-client
         run: |
           mkdir -p dist

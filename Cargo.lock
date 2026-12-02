@@ -23,7 +23,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "chaos"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#f2476c3c06e56711c875cbf03ad1ad3740e812c6"
+source = "git+https://github.com/sub-net/chaOS#afc03ed86f0729615eb0b7f4233f9ff42ae0f0e5"
 dependencies = [
  "chaos-dma",
  "chaos-pci",
@@ -35,7 +35,7 @@ dependencies = [
 [[package]]
 name = "chaos-dma"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#f2476c3c06e56711c875cbf03ad1ad3740e812c6"
+source = "git+https://github.com/sub-net/chaOS#afc03ed86f0729615eb0b7f4233f9ff42ae0f0e5"
 
 [[package]]
 name = "chaos-kv"
@@ -48,7 +48,7 @@ dependencies = [
 [[package]]
 name = "chaos-pci"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#f2476c3c06e56711c875cbf03ad1ad3740e812c6"
+source = "git+https://github.com/sub-net/chaOS#afc03ed86f0729615eb0b7f4233f9ff42ae0f0e5"
 
 [[package]]
 name = "defmt"

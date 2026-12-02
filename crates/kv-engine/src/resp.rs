@@ -3,8 +3,9 @@
 use alloc::format;
 use alloc::vec::Vec;
 
+use crate::config::Role;
 use crate::store::{KvStore, SetMode, SetOutcome};
-use crate::wal::NvdimmWal;
+use crate::wal::{NvdimmWal, encode_repl_del, encode_repl_flush, encode_repl_set};
 
 const MAX_BULK_ARGS: usize = 64;
 const MAX_BULK_LEN: usize = 512 * 1024;
@@ -30,6 +31,8 @@ pub enum ExecAction {
 pub struct ServerInfo<'a> {
     pub version: &'a str,
     pub boot_mode: &'a str,
+    pub role: Role,
+    pub cluster_id: u16,
     pub uptime_ms: u64,
     pub ip_mtu: usize,
     pub ipv6_str: &'a str,
@@ -39,6 +42,11 @@ pub struct ServerInfo<'a> {
     pub nvdimm_replayed_ops: u64,
     pub heap_used_bytes: usize,
     pub heap_free_bytes: usize,
+    pub l2_attached: bool,
+    pub l2_mtu: usize,
+    pub l2_tx_frames: u64,
+    pub l2_rx_frames: u64,
+    pub l2_replicated_ops: u64,
 }
 
 /// Parse a single RESP2 multibulk (`*N\r\n$L\r\n...`) or inline (`PING\r\n`) command.
@@ -155,7 +163,8 @@ fn parse_inline(buf: &[u8]) -> ParseResult<'_> {
     }
 }
 
-/// Execute one parsed RESP2 command against `store` + optional `wal`, appending the RESP2 reply to `out`.
+/// Execute one parsed RESP2 command against `store` + optional `wal`, appending
+/// the RESP2 reply to `out` and any replicated WAL mutations to `repl_out`.
 pub fn exec_command(
     store: &mut KvStore,
     mut wal: Option<&mut NvdimmWal<'_>>,
@@ -163,6 +172,7 @@ pub fn exec_command(
     now_ms: u64,
     info: &ServerInfo<'_>,
     out: &mut Vec<u8>,
+    repl_out: &mut Vec<Vec<u8>>,
 ) -> ExecAction {
     if args.is_empty() {
         return ExecAction::Continue;
@@ -174,6 +184,24 @@ pub fn exec_command(
     }
     let cmd = &cmd_upper[..cmd_len];
 
+    let is_write = matches!(
+        cmd,
+        b"SET"
+            | b"DEL"
+            | b"EXPIRE"
+            | b"PEXPIRE"
+            | b"INCR"
+            | b"DECR"
+            | b"INCRBY"
+            | b"DECRBY"
+            | b"FLUSHDB"
+            | b"FLUSHALL"
+    );
+    if is_write && info.role == Role::Replica {
+        write_err(out, "READONLY You can't write against a read only replica.");
+        return ExecAction::Continue;
+    }
+
     match cmd {
         b"PING" => {
             if args.len() >= 2 {
@@ -181,6 +209,9 @@ pub fn exec_command(
             } else {
                 out.extend_from_slice(b"+PONG\r\n");
             }
+        }
+        b"ROLE" => {
+            write_bulk(out, info.role.as_str().as_bytes());
         }
         b"ECHO" => {
             if args.len() != 2 {
@@ -258,6 +289,9 @@ pub fn exec_command(
                             if let Some(w) = wal.as_deref_mut() {
                                 let _ = w.log_set(store, args[1], args[2], ttl_ms, now_ms);
                             }
+                            if let Some(pkt) = encode_repl_set(args[1], args[2], ttl_ms) {
+                                repl_out.push(pkt);
+                            }
                             out.extend_from_slice(b"+OK\r\n");
                         }
                         SetOutcome::SkippedCondition => {
@@ -277,6 +311,9 @@ pub fn exec_command(
                         deleted += 1;
                         if let Some(w) = wal.as_deref_mut() {
                             let _ = w.log_del(store, k, now_ms);
+                        }
+                        if let Some(pkt) = encode_repl_del(k) {
+                            repl_out.push(pkt);
                         }
                     }
                 }
@@ -306,11 +343,19 @@ pub fn exec_command(
                     v
                 };
                 if store.expire(args[1], ms, now_ms) {
-                    if let Some(w) = wal.as_deref_mut() {
-                        if let Some(val) = store.get(args[1], now_ms).map(|s| s.to_vec()) {
+                    if let Some(val) = store.get(args[1], now_ms).map(|s| s.to_vec()) {
+                        if let Some(w) = wal.as_deref_mut() {
                             let _ = w.log_set(store, args[1], &val, Some(ms), now_ms);
-                        } else {
+                        }
+                        if let Some(pkt) = encode_repl_set(args[1], &val, Some(ms)) {
+                            repl_out.push(pkt);
+                        }
+                    } else {
+                        if let Some(w) = wal.as_deref_mut() {
                             let _ = w.log_del(store, args[1], now_ms);
+                        }
+                        if let Some(pkt) = encode_repl_del(args[1]) {
+                            repl_out.push(pkt);
                         }
                     }
                     write_int(out, 1);
@@ -359,6 +404,9 @@ pub fn exec_command(
                     if let Some(w) = wal.as_deref_mut() {
                         let _ = w.log_set(store, args[1], &encoded, rem_ttl, now_ms);
                     }
+                    if let Some(pkt) = encode_repl_set(args[1], &encoded, rem_ttl) {
+                        repl_out.push(pkt);
+                    }
                     write_int(out, val);
                 }
                 Err(()) => write_err(out, "ERR value is not an integer or out of range"),
@@ -390,6 +438,7 @@ pub fn exec_command(
             if let Some(w) = wal.as_deref_mut() {
                 w.log_flush();
             }
+            repl_out.push(encode_repl_flush());
             out.extend_from_slice(b"+OK\r\n");
         }
         b"INFO" => {
@@ -398,9 +447,11 @@ pub fn exec_command(
                 None => (false, 0, 0, 0),
             };
             let body = format!(
-                "# Server\r\nchaos_kv_version:{}\r\nboot_mode:{}\r\nuptime_ms:{}\r\nipv6_addr:{}\r\ntcp_port:{}\r\nip_mtu:{}\r\nactive_conns:{}\r\nops_total:{}\r\n# Store\r\nkeys:{}\r\nused_bytes:{}\r\nheap_used_bytes:{}\r\nheap_free_bytes:{}\r\n# Persistence\r\nnvdimm_attached:{}\r\nnvdimm_used_bytes:{}\r\nnvdimm_capacity_bytes:{}\r\nnvdimm_replayed_ops:{}\r\nnvdimm_compactions:{}\r\n",
+                "# Server\r\nchaos_kv_version:{}\r\nboot_mode:{}\r\nrole:{}\r\ncluster_id:{}\r\nuptime_ms:{}\r\nipv6_addr:{}\r\ntcp_port:{}\r\nip_mtu:{}\r\nactive_conns:{}\r\nops_total:{}\r\n# Store\r\nkeys:{}\r\nused_bytes:{}\r\nheap_used_bytes:{}\r\nheap_free_bytes:{}\r\n# Persistence\r\nnvdimm_attached:{}\r\nnvdimm_used_bytes:{}\r\nnvdimm_capacity_bytes:{}\r\nnvdimm_replayed_ops:{}\r\nnvdimm_compactions:{}\r\n# Replication\r\nl2_attached:{}\r\nl2_ethertype:0x88b5\r\nl2_mtu:{}\r\nl2_tx_frames:{}\r\nl2_rx_frames:{}\r\nl2_replicated_ops:{}\r\n",
                 info.version,
                 info.boot_mode,
+                info.role.as_str(),
+                info.cluster_id,
                 info.uptime_ms,
                 info.ipv6_str,
                 info.port,
@@ -416,6 +467,11 @@ pub fn exec_command(
                 nv_cap,
                 info.nvdimm_replayed_ops,
                 nv_comp,
+                info.l2_attached,
+                info.l2_mtu,
+                info.l2_tx_frames,
+                info.l2_rx_frames,
+                info.l2_replicated_ops,
             );
             write_bulk(out, body.as_bytes());
         }
@@ -469,10 +525,12 @@ pub fn write_err(out: &mut Vec<u8>, msg: &str) {
 mod tests {
     use super::*;
 
-    fn dummy_info() -> ServerInfo<'static> {
+    fn dummy_info(role: Role) -> ServerInfo<'static> {
         ServerInfo {
             version: "0.1.0",
             boot_mode: "pvh",
+            role,
+            cluster_id: 1,
             uptime_ms: 42,
             ip_mtu: 9000,
             ipv6_str: "2001:db8::20",
@@ -482,6 +540,11 @@ mod tests {
             nvdimm_replayed_ops: 0,
             heap_used_bytes: 1024,
             heap_free_bytes: 65536,
+            l2_attached: true,
+            l2_mtu: 9000,
+            l2_tx_frames: 0,
+            l2_rx_frames: 0,
+            l2_replicated_ops: 0,
         }
     }
 
@@ -490,23 +553,44 @@ mod tests {
         let wire = b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\nGET foo\r\n*1\r\n$4\r\nPI";
         let mut store = KvStore::new();
         let mut out = Vec::new();
+        let mut repl = Vec::new();
         let mut pos = 0;
 
         match parse_command(&wire[pos..]) {
             ParseResult::Command { args, consumed } => {
-                exec_command(&mut store, None, &args, 100, &dummy_info(), &mut out);
+                exec_command(&mut store, None, &args, 100, &dummy_info(Role::Primary), &mut out, &mut repl);
                 pos += consumed;
             }
             other => panic!("unexpected: {other:?}"),
         }
         match parse_command(&wire[pos..]) {
             ParseResult::Command { args, consumed } => {
-                exec_command(&mut store, None, &args, 100, &dummy_info(), &mut out);
+                exec_command(&mut store, None, &args, 100, &dummy_info(Role::Primary), &mut out, &mut repl);
                 pos += consumed;
             }
             other => panic!("unexpected: {other:?}"),
         }
         assert_eq!(parse_command(&wire[pos..]), ParseResult::Incomplete);
         assert_eq!(out, b"+OK\r\n$3\r\nbar\r\n");
+        assert_eq!(repl.len(), 1);
+
+        // Verify replica applies replicated WAL payload and rejects direct client writes
+        let mut replica_store = KvStore::new();
+        assert!(crate::wal::apply_repl_payload(&repl[0], &mut replica_store, None, 200));
+        assert_eq!(replica_store.get(b"foo", 200), Some(b"bar".as_slice()));
+
+        let mut ro_out = Vec::new();
+        let mut ro_repl = Vec::new();
+        exec_command(
+            &mut replica_store,
+            None,
+            &[b"SET", b"x", b"y"],
+            200,
+            &dummy_info(Role::Replica),
+            &mut ro_out,
+            &mut ro_repl,
+        );
+        assert!(ro_out.starts_with(b"-READONLY"));
+        assert!(ro_repl.is_empty());
     }
 }

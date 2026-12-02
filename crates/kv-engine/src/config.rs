@@ -1,15 +1,33 @@
 //! Zero-dependency `no_std` IPv6 CIDR + PVH `-append` cmdline parser.
 //!
 //! Example cmdline:
-//! `ip=2001:db8:100::20/64 port=6379 gw=2001:db8:100::1`
+//! `ip=2001:db8:100::20/64 port=6379 gw=2001:db8:100::1 role=primary cluster=1`
 
-/// Parsed runtime network configuration for `chaOS-kv`.
+/// Replication role on the raw Layer-2 Ethernet fabric (`0x88B5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Primary,
+    Replica,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Replica => "replica",
+        }
+    }
+}
+
+/// Parsed runtime network and replication configuration for `chaOS-kv`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetConfig {
     pub ipv6: [u16; 8],
     pub prefix_len: u8,
     pub gateway: Option<[u16; 8]>,
     pub port: u16,
+    pub role: Role,
+    pub cluster_id: u16,
 }
 
 impl Default for NetConfig {
@@ -20,6 +38,8 @@ impl Default for NetConfig {
             prefix_len: 64,
             gateway: None,
             port: 6379,
+            role: Role::Primary,
+            cluster_id: 1,
         }
     }
 }
@@ -42,6 +62,16 @@ pub fn parse_cmdline(cmdline: &str) -> NetConfig {
                 && p > 0
             {
                 cfg.port = p;
+            }
+        } else if let Some(val) = token.strip_prefix("role=") {
+            if val.eq_ignore_ascii_case("replica") || val.eq_ignore_ascii_case("standby") {
+                cfg.role = Role::Replica;
+            } else if val.eq_ignore_ascii_case("primary") || val.eq_ignore_ascii_case("master") {
+                cfg.role = Role::Primary;
+            }
+        } else if let Some(val) = token.strip_prefix("cluster=") {
+            if let Ok(cid) = val.parse::<u16>() {
+                cfg.cluster_id = cid;
             }
         }
     }
