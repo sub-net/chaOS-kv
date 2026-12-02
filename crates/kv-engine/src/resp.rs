@@ -47,6 +47,9 @@ pub struct ServerInfo<'a> {
     pub l2_tx_frames: u64,
     pub l2_rx_frames: u64,
     pub l2_replicated_ops: u64,
+    pub rx_irq_armed: bool,
+    pub lapic_wakeups: u64,
+    pub irq_wakeups: u64,
 }
 
 /// Parse a single RESP2 multibulk (`*N\r\n$L\r\n...`) or inline (`PING\r\n`) command.
@@ -447,7 +450,7 @@ pub fn exec_command(
                 None => (false, 0, 0, 0),
             };
             let body = format!(
-                "# Server\r\nchaos_kv_version:{}\r\nboot_mode:{}\r\nrole:{}\r\ncluster_id:{}\r\nuptime_ms:{}\r\nipv6_addr:{}\r\ntcp_port:{}\r\nip_mtu:{}\r\nactive_conns:{}\r\nops_total:{}\r\n# Store\r\nkeys:{}\r\nused_bytes:{}\r\nheap_used_bytes:{}\r\nheap_free_bytes:{}\r\n# Persistence\r\nnvdimm_attached:{}\r\nnvdimm_used_bytes:{}\r\nnvdimm_capacity_bytes:{}\r\nnvdimm_replayed_ops:{}\r\nnvdimm_compactions:{}\r\n# Replication\r\nl2_attached:{}\r\nl2_ethertype:0x88b5\r\nl2_mtu:{}\r\nl2_tx_frames:{}\r\nl2_rx_frames:{}\r\nl2_replicated_ops:{}\r\n",
+                "# Server\r\nchaos_kv_version:{}\r\nboot_mode:{}\r\nrole:{}\r\ncluster_id:{}\r\nuptime_ms:{}\r\nipv6_addr:{}\r\ntcp_port:{}\r\nip_mtu:{}\r\nactive_conns:{}\r\nops_total:{}\r\nrx_irq_armed:{}\r\nlapic_wakeups:{}\r\nirq_wakeups:{}\r\n# Store\r\nkeys:{}\r\nused_bytes:{}\r\nheap_used_bytes:{}\r\nheap_free_bytes:{}\r\n# Persistence\r\nnvdimm_attached:{}\r\nnvdimm_used_bytes:{}\r\nnvdimm_capacity_bytes:{}\r\nnvdimm_replayed_ops:{}\r\nnvdimm_compactions:{}\r\n# Replication\r\nl2_attached:{}\r\nl2_ethertype:0x88b5\r\nl2_mtu:{}\r\nl2_tx_frames:{}\r\nl2_rx_frames:{}\r\nl2_replicated_ops:{}\r\n",
                 info.version,
                 info.boot_mode,
                 info.role.as_str(),
@@ -458,6 +461,9 @@ pub fn exec_command(
                 info.ip_mtu,
                 info.active_conns,
                 info.ops_total,
+                info.rx_irq_armed,
+                info.lapic_wakeups,
+                info.irq_wakeups,
                 store.len(),
                 store.used_bytes(),
                 info.heap_used_bytes,
@@ -545,6 +551,9 @@ mod tests {
             l2_tx_frames: 0,
             l2_rx_frames: 0,
             l2_replicated_ops: 0,
+            rx_irq_armed: true,
+            lapic_wakeups: 0,
+            irq_wakeups: 0,
         }
     }
 

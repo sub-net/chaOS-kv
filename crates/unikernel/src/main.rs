@@ -48,7 +48,7 @@ struct ChaosKvModule;
 
 impl Module for ChaosKvModule {
     const NAME: &'static str = "chaOS-kv";
-    const VERSION: &'static str = "0.2.1";
+    const VERSION: &'static str = "0.2.2";
 
     fn run(ctx: &mut BootContext) -> ! {
         let now_ms = || chaos::time::now_ns() / 1_000_000;
@@ -254,6 +254,10 @@ impl Module for ChaosKvModule {
                                     l2_tx_frames,
                                     l2_rx_frames,
                                     l2_replicated_ops,
+                                    rx_irq_armed: net.rx_irq_capable()
+                                        && l2.as_ref().is_none_or(|f| f.rx_irq_capable()),
+                                    lapic_wakeups: chaos::idt::lapic_wakeups(),
+                                    irq_wakeups: chaos::idt::irq_wakeups(),
                                 };
                                 repl_queue.clear();
                                 let act = exec_command(
@@ -323,7 +327,7 @@ impl Module for ChaosKvModule {
             if chaos::serial::poll_console() {
                 did_work = true;
                 kprintln!(
-                    "[kv]   STATUS uptime={}s listen=[{}]:{} mtu={} keys={} ops={} conns={} wakeups={}",
+                    "[kv]   STATUS uptime={}s listen=[{}]:{} mtu={} keys={} ops={} conns={} timer_wake={} irq_wake={}",
                     t_ms / 1_000,
                     ipv6_str,
                     net_cfg.port,
@@ -332,17 +336,43 @@ impl Module for ChaosKvModule {
                     ops_total,
                     active_conns,
                     chaos::idt::lapic_wakeups(),
+                    chaos::idt::irq_wakeups(),
                 );
             }
 
             if did_work {
                 last_activity_ms = t_ms;
                 core::hint::spin_loop();
-            } else if t_ms.saturating_sub(last_activity_ms) >= 2
-                && !net.has_rx_ready()
-                && !l2.as_ref().is_some_and(|f| f.has_rx_ready())
-            {
-                let _ = chaos::idle_us(1_000);
+            } else if t_ms.saturating_sub(last_activity_ms) >= 2 {
+                // Arm VirtIO MSI-X RX interrupts across all attached NICs before `hlt` so
+                // incoming packets wake the vCPU immediately while idle timer ticks drop to ~4 Hz.
+                let irq_armed = net.rx_irq_capable()
+                    && l2.as_ref().is_none_or(|f| f.rx_irq_capable());
+                if irq_armed {
+                    net.set_rx_irq(true);
+                    if let Some(ref mut fabric) = l2 {
+                        fabric.set_rx_irq(true);
+                    }
+                }
+                // Re-check used rings after the `SeqCst` fence in `set_rx_irq(true)` to avoid
+                // any lost wakeup if a frame landed before the host observed `avail.flags == 0`.
+                if !net.has_rx_ready() && !l2.as_ref().is_some_and(|f| f.has_rx_ready()) {
+                    let fallback_us = if irq_armed { 250_000 } else { 1_000 };
+                    let wait_us = match net.poll_delay_us(&sockets) {
+                        Some(0) => 0,
+                        Some(d) => d.clamp(100, fallback_us),
+                        None => fallback_us,
+                    };
+                    if wait_us > 0 {
+                        let _ = chaos::idle_us(wait_us);
+                    }
+                }
+                if irq_armed {
+                    net.set_rx_irq(false);
+                    if let Some(ref mut fabric) = l2 {
+                        fabric.set_rx_irq(false);
+                    }
+                }
             } else {
                 core::hint::spin_loop();
             }
