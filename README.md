@@ -41,7 +41,7 @@ tablet: 0
 balloon: 0
 cpu: host,flags=+invtsc;+pdpe1gb
 hugepages: 1024
-net0: virtio=...,bridge=vmbr0,mtu=9000,firewall=0,rombar=0
+net0: virtio=...,bridge=vmbr0,mtu=9000,firewall=0
 args: -machine q35,nvdimm=on,sata=off,hpet=off,graphics=off -cpu host,host-phys-bits=true,migratable=no,invtsc=on,pdpe1gb=on,kvm-pv-eoi=on -m 1024M,slots=2,maxmem=4096M -kernel /var/lib/vz/images/chaos-kv-pvh.elf -append "ip=2001:db8:100::20/64 port=6379 gw=2001:db8:100::1" -object memory-backend-file,id=nvdimm0,share=on,prealloc=on,mem-path=/var/lib/chaos/nvdimm/kv.img,size=1024M -device nvdimm,id=nv0,memdev=nvdimm0
 ```
 
