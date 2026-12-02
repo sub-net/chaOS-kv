@@ -14,7 +14,7 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use chaos::ipv6::smoltcp::iface::{SocketHandle, SocketSet, SocketStorage};
+use chaos::ipv6::smoltcp::iface::{PollResult, SocketHandle, SocketSet, SocketStorage};
 use chaos::ipv6::smoltcp::socket::tcp::{self, State as TcpState};
 use chaos::ipv6::smoltcp::wire::Ipv6Address;
 use chaos::{BootContext, Module, kprintln};
@@ -48,7 +48,7 @@ struct ChaosKvModule;
 
 impl Module for ChaosKvModule {
     const NAME: &'static str = "chaOS-kv";
-    const VERSION: &'static str = "0.1.0";
+    const VERSION: &'static str = "0.2.1";
 
     fn run(ctx: &mut BootContext) -> ! {
         let now_ms = || chaos::time::now_ns() / 1_000_000;
@@ -146,18 +146,19 @@ impl Module for ChaosKvModule {
         let mut l2_replicated_ops = 0u64;
         let mut last_repl_seq = 0u64;
         let mut last_sweep_ms = now_ms();
+        let mut last_activity_ms = last_sweep_ms;
         let mut tmp_rx = [0u8; 8192];
         let mut repl_queue: Vec<Vec<u8>> = Vec::with_capacity(16);
 
         loop {
-            let _ = net.poll(&mut sockets);
+            let mut did_work = net.poll(&mut sockets) == PollResult::SocketStateChanged;
             let t_ms = now_ms();
 
             // Poll raw Layer-2 Ethernet fabric (0x88B5) on NIC1.
             if let Some(ref mut fabric) = l2 {
                 let cluster_id = net_cfg.cluster_id;
                 let role = net_cfg.role;
-                fabric.poll_recv(|frame| {
+                let rx_n = fabric.poll_recv(|frame| {
                     if role == Role::Replica
                         && frame.cluster_id == cluster_id
                         && frame.msg_type == MSG_REPL_OP
@@ -168,6 +169,9 @@ impl Module for ChaosKvModule {
                         l2_replicated_ops = l2_replicated_ops.saturating_add(1);
                     }
                 });
+                if rx_n > 0 {
+                    did_work = true;
+                }
             }
 
             if t_ms.saturating_sub(last_sweep_ms) >= 1_000 {
@@ -195,6 +199,9 @@ impl Module for ChaosKvModule {
                 // 1. Drain any pending outgoing response bytes first.
                 if c.tx_off < c.tx_buf.len() && sock.can_send() {
                     if let Ok(sent) = sock.send_slice(&c.tx_buf[c.tx_off..]) {
+                        if sent > 0 {
+                            did_work = true;
+                        }
                         c.tx_off += sent;
                         if c.tx_off >= c.tx_buf.len() {
                             c.tx_buf.clear();
@@ -207,7 +214,10 @@ impl Module for ChaosKvModule {
                 while sock.can_recv() && c.rx_buf.len() < MAX_RX_STAGING && !c.closing {
                     match sock.recv_slice(&mut tmp_rx) {
                         Ok(0) => break,
-                        Ok(n) => c.rx_buf.extend_from_slice(&tmp_rx[..n]),
+                        Ok(n) => {
+                            did_work = true;
+                            c.rx_buf.extend_from_slice(&tmp_rx[..n]);
+                        }
                         Err(_) => break,
                     }
                 }
@@ -219,6 +229,7 @@ impl Module for ChaosKvModule {
                     while consumed_total < c.rx_buf.len() {
                         match parse_command(&c.rx_buf[consumed_total..]) {
                             ParseResult::Command { args, consumed } => {
+                                did_work = true;
                                 ops_total += 1;
                                 let (l2_attached, l2_tx_frames, l2_rx_frames) = match l2.as_ref() {
                                     Some(f) => (true, f.tx_frames(), f.rx_frames()),
@@ -290,6 +301,9 @@ impl Module for ChaosKvModule {
                 // 3. Flush newly produced responses immediately.
                 if c.tx_off < c.tx_buf.len() && sock.can_send() {
                     if let Ok(sent) = sock.send_slice(&c.tx_buf[c.tx_off..]) {
+                        if sent > 0 {
+                            did_work = true;
+                        }
                         c.tx_off += sent;
                         if c.tx_off >= c.tx_buf.len() {
                             c.tx_buf.clear();
@@ -301,11 +315,37 @@ impl Module for ChaosKvModule {
                 // 4. Cleanly close when peer closed or QUIT completed flushing.
                 if (c.closing || sock.state() == TcpState::CloseWait) && c.tx_off >= c.tx_buf.len()
                 {
+                    did_work = true;
                     sock.close();
                 }
             }
 
-            core::hint::spin_loop();
+            if chaos::serial::poll_console() {
+                did_work = true;
+                kprintln!(
+                    "[kv]   STATUS uptime={}s listen=[{}]:{} mtu={} keys={} ops={} conns={} wakeups={}",
+                    t_ms / 1_000,
+                    ipv6_str,
+                    net_cfg.port,
+                    ip_mtu,
+                    store.len(),
+                    ops_total,
+                    active_conns,
+                    chaos::idt::lapic_wakeups(),
+                );
+            }
+
+            if did_work {
+                last_activity_ms = t_ms;
+                core::hint::spin_loop();
+            } else if t_ms.saturating_sub(last_activity_ms) >= 2
+                && !net.has_rx_ready()
+                && !l2.as_ref().is_some_and(|f| f.has_rx_ready())
+            {
+                let _ = chaos::idle_us(1_000);
+            } else {
+                core::hint::spin_loop();
+            }
         }
     }
 }
