@@ -1,0 +1,7 @@
+/target
+/dist
+*.img
+*.efi
+*.elf
+*.bin
+*.log

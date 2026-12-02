@@ -1,0 +1,19 @@
+[package]
+name = "chaos-kv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "chaOS Ring-0 IPv6 RESP2 in-memory and NVDIMM-persistent KV appliance"
+
+[[bin]]
+name = "BOOTX64"
+path = "src/main.rs"
+
+[features]
+default = ["uefi"]
+uefi = ["chaos/esp-fs"]
+pvh = ["chaos/pvh"]
+
+[dependencies]
+chaos.workspace = true
+kv-engine.workspace = true

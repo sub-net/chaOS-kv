@@ -1,0 +1,274 @@
+#![no_std]
+#![no_main]
+
+//! `chaOS-kv`: Ring-0 IPv6 RESP2 (Redis-compatible) in-memory and NVDIMM-persistent
+//! key-value store running on `chaOS`.
+//!
+//! - Direct PVH boot (`--features pvh`, ~55 ms cold boot, 1 GiB huge pages) accepts
+//!   runtime network config via `-append "ip=2001:db8:100::20/64 port=6379 gw=2001:db8:100::1"`.
+//! - UEFI boot (`--features uefi`, default) accepts optional compile-time `CHAOS_KV_CMDLINE`.
+//! - If an ACPI NFIT persistent NVDIMM aperture is attached, every write is appended to a
+//!   CRC32-protected WAL and replayed automatically across cold VM reboots.
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use chaos::ipv6::smoltcp::iface::{SocketHandle, SocketSet, SocketStorage};
+use chaos::ipv6::smoltcp::socket::tcp::{self, State as TcpState};
+use chaos::ipv6::smoltcp::wire::Ipv6Address;
+use chaos::{BootContext, Module, kprintln};
+use kv_engine::{
+    ExecAction, KvStore, NvdimmWal, ParseResult, ServerInfo, exec_command, parse_cmdline,
+    parse_command,
+};
+
+const MAX_CONNS: usize = 16;
+const TCP_BUF_SIZE: usize = 32 * 1024;
+const MAX_RX_STAGING: usize = 128 * 1024;
+
+struct ConnState {
+    handle: SocketHandle,
+    rx_buf: Vec<u8>,
+    tx_buf: Vec<u8>,
+    tx_off: usize,
+    closing: bool,
+}
+
+impl ConnState {
+    fn reset(&mut self) {
+        self.rx_buf.clear();
+        self.tx_buf.clear();
+        self.tx_off = 0;
+        self.closing = false;
+    }
+}
+
+struct ChaosKvModule;
+
+impl Module for ChaosKvModule {
+    const NAME: &'static str = "chaOS-kv";
+    const VERSION: &'static str = "0.1.0";
+
+    fn run(ctx: &mut BootContext) -> ! {
+        let now_ms = || chaos::time::now_ns() / 1_000_000;
+        let boot_mode = if chaos::features::PVH { "pvh" } else { "uefi" };
+
+        let cmdline = resolve_cmdline(ctx);
+        let net_cfg = parse_cmdline(cmdline);
+        let ipv6 = Ipv6Address::from(net_cfg.ipv6);
+        let ipv6_str = format!("{ipv6}");
+
+        // Mount optional ACPI NFIT NVDIMM aperture and replay persisted WAL.
+        let mut store = KvStore::new();
+        let mut nvdimm_replayed_ops = 0u64;
+        let mut wal: Option<NvdimmWal<'static>> = None;
+
+        if let Some(region) = ctx
+            .nvdimm
+            .regions()
+            .iter()
+            .find(|r| r.is_persistent() && r.is_mapped())
+        {
+            let slice = unsafe { region.as_mut_slice() };
+            if let Some((mounted, stats)) =
+                NvdimmWal::mount_and_replay(slice, &mut store, now_ms())
+            {
+                nvdimm_replayed_ops = stats.replayed_ops;
+                kprintln!(
+                    "[kv]   NVDIMM WAL mounted: fresh={} replayed_ops={} keys={} used={}B/{}MiB truncated={}",
+                    stats.formatted_fresh,
+                    stats.replayed_ops,
+                    store.len(),
+                    stats.bytes_used,
+                    stats.capacity_bytes / (1024 * 1024),
+                    stats.truncated_tail,
+                );
+                wal = Some(mounted);
+            }
+        } else {
+            kprintln!("[kv]   running in volatile RAM mode (no NVDIMM attached)");
+        }
+
+        let Some(mut net) = ctx.net.take() else {
+            kprintln!("[kv]   no virtio-net-pci device attached; halting.");
+            chaos::halt();
+        };
+
+        net.add_ipv6_cidr(ipv6, net_cfg.prefix_len);
+        if let Some(gw) = net_cfg.gateway {
+            net.set_default_gateway_v6(Ipv6Address::from(gw));
+        }
+
+        let mut storage: Vec<SocketStorage<'_>> = Vec::with_capacity(MAX_CONNS);
+        for _ in 0..MAX_CONNS {
+            storage.push(SocketStorage::EMPTY);
+        }
+        let mut sockets = SocketSet::new(storage);
+
+        let mut conns: Vec<ConnState> = Vec::with_capacity(MAX_CONNS);
+        for _ in 0..MAX_CONNS {
+            let rx = tcp::SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
+            let tx = tcp::SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]);
+            let mut sock = tcp::Socket::new(rx, tx);
+            let _ = sock.listen(net_cfg.port);
+            let handle = sockets.add(sock);
+            conns.push(ConnState {
+                handle,
+                rx_buf: Vec::with_capacity(4096),
+                tx_buf: Vec::with_capacity(4096),
+                tx_off: 0,
+                closing: false,
+            });
+        }
+
+        let ip_mtu = net.ip_mtu();
+        kprintln!(
+            "[kv]   READY mode={} listen=[{}]:{}/{} mtu={} conns={} nvdimm={} keys={} boot_us={}",
+            boot_mode,
+            ipv6_str,
+            net_cfg.port,
+            net_cfg.prefix_len,
+            ip_mtu,
+            MAX_CONNS,
+            wal.is_some(),
+            store.len(),
+            chaos::time::now_ns() / 1_000,
+        );
+
+        let mut ops_total = 0u64;
+        let mut last_sweep_ms = now_ms();
+        let mut tmp_rx = [0u8; 8192];
+
+        loop {
+            let _ = net.poll(&mut sockets);
+            let t_ms = now_ms();
+
+            if t_ms.saturating_sub(last_sweep_ms) >= 1_000 {
+                let _ = store.sweep_expired(t_ms);
+                last_sweep_ms = t_ms;
+            }
+
+            let mut active_conns = 0usize;
+            for c in &conns {
+                let s = sockets.get::<tcp::Socket>(c.handle);
+                if matches!(s.state(), TcpState::Established | TcpState::CloseWait) {
+                    active_conns += 1;
+                }
+            }
+
+            for c in &mut conns {
+                let sock = sockets.get_mut::<tcp::Socket>(c.handle);
+
+                if !sock.is_open() {
+                    c.reset();
+                    let _ = sock.listen(net_cfg.port);
+                    continue;
+                }
+
+                // 1. Drain any pending outgoing response bytes first.
+                if c.tx_off < c.tx_buf.len() && sock.can_send() {
+                    if let Ok(sent) = sock.send_slice(&c.tx_buf[c.tx_off..]) {
+                        c.tx_off += sent;
+                        if c.tx_off >= c.tx_buf.len() {
+                            c.tx_buf.clear();
+                            c.tx_off = 0;
+                        }
+                    }
+                }
+
+                // 2. Receive incoming bytes and execute pipelined RESP2 commands.
+                while sock.can_recv() && c.rx_buf.len() < MAX_RX_STAGING && !c.closing {
+                    match sock.recv_slice(&mut tmp_rx) {
+                        Ok(0) => break,
+                        Ok(n) => c.rx_buf.extend_from_slice(&tmp_rx[..n]),
+                        Err(_) => break,
+                    }
+                }
+
+                if !c.rx_buf.is_empty() && !c.closing {
+                    let (heap_used_bytes, heap_free_bytes) =
+                        chaos::heap::stats().unwrap_or((0, 0));
+                    let mut consumed_total = 0usize;
+                    while consumed_total < c.rx_buf.len() {
+                        match parse_command(&c.rx_buf[consumed_total..]) {
+                            ParseResult::Command { args, consumed } => {
+                                ops_total += 1;
+                                let info = ServerInfo {
+                                    version: Self::VERSION,
+                                    boot_mode,
+                                    uptime_ms: t_ms,
+                                    ip_mtu,
+                                    ipv6_str: &ipv6_str,
+                                    port: net_cfg.port,
+                                    ops_total,
+                                    active_conns,
+                                    nvdimm_replayed_ops,
+                                    heap_used_bytes,
+                                    heap_free_bytes,
+                                };
+                                let act = exec_command(
+                                    &mut store,
+                                    wal.as_mut(),
+                                    &args,
+                                    t_ms,
+                                    &info,
+                                    &mut c.tx_buf,
+                                );
+                                consumed_total += consumed;
+                                if act == ExecAction::Quit {
+                                    c.closing = true;
+                                    break;
+                                }
+                            }
+                            ParseResult::Incomplete => break,
+                            ParseResult::Error(msg) => {
+                                kv_engine::resp::write_err(&mut c.tx_buf, msg);
+                                c.closing = true;
+                                consumed_total = c.rx_buf.len();
+                                break;
+                            }
+                        }
+                    }
+                    if consumed_total > 0 {
+                        c.rx_buf.drain(..consumed_total);
+                    }
+                }
+
+                // 3. Flush newly produced responses immediately.
+                if c.tx_off < c.tx_buf.len() && sock.can_send() {
+                    if let Ok(sent) = sock.send_slice(&c.tx_buf[c.tx_off..]) {
+                        c.tx_off += sent;
+                        if c.tx_off >= c.tx_buf.len() {
+                            c.tx_buf.clear();
+                            c.tx_off = 0;
+                        }
+                    }
+                }
+
+                // 4. Cleanly close when peer closed or QUIT completed flushing.
+                if (c.closing || sock.state() == TcpState::CloseWait) && c.tx_off >= c.tx_buf.len()
+                {
+                    sock.close();
+                }
+            }
+
+            core::hint::spin_loop();
+        }
+    }
+}
+
+fn resolve_cmdline(ctx: &BootContext) -> &'static str {
+    #[cfg(feature = "pvh")]
+    if let Some(cmd) = ctx.cmdline
+        && !cmd.is_empty()
+    {
+        return cmd;
+    }
+    let _ = ctx;
+    option_env!("CHAOS_KV_CMDLINE").unwrap_or("")
+}
+
+chaos::entry!(ChaosKvModule);

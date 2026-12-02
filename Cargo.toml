@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kv-engine",
+    "crates/unikernel",
+    "crates/kv-client",
+]
+# `unikernel` targets `x86_64-unknown-uefi` or `x86_64-unknown-none` and is built explicitly.
+default-members = [
+    "crates/kv-engine",
+    "crates/kv-client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+chaos = { git = "https://github.com/sub-net/chaOS", default-features = false, features = ["serial", "acpi", "alloc", "time", "rng", "idt", "nvdimm", "pci", "dma", "ipv6"] }
+kv-engine = { path = "crates/kv-engine" }
+smoltcp = { version = "0.13", default-features = false }
