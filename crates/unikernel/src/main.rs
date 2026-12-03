@@ -48,7 +48,7 @@ struct ChaosKvModule;
 
 impl Module for ChaosKvModule {
     const NAME: &'static str = "chaOS-kv";
-    const VERSION: &'static str = "0.2.3";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
     fn run(ctx: &mut BootContext) -> ! {
         let now_ms = || chaos::time::now_ns() / 1_000_000;

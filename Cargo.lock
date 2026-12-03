@@ -45,7 +45,7 @@ source = "git+https://github.com/sub-net/chaOS#db28ecdad89b9585cd7fe064352dfdd56
 
 [[package]]
 name = "chaos-kv"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "chaos",
  "kv-engine",
@@ -117,14 +117,14 @@ dependencies = [
 
 [[package]]
 name = "kv-client"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "smoltcp",
 ]
 
 [[package]]
 name = "kv-engine"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "chaos-crc32",
 ]
