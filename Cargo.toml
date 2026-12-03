@@ -18,6 +18,7 @@ license = "MIT"
 
 [workspace.dependencies]
 chaos = { git = "https://github.com/sub-net/chaOS", default-features = false, features = ["serial", "acpi", "alloc", "time", "rng", "idt", "nvdimm", "pci", "dma", "ipv6", "l2-fabric"] }
+chaos-crc32 = { git = "https://github.com/sub-net/chaOS" }
 kv-engine = { path = "crates/kv-engine" }
 smoltcp = { version = "0.13", default-features = false }
 

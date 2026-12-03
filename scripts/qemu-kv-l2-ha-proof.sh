@@ -21,8 +21,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+PVH_LD="$(cargo metadata --manifest-path "$ROOT_DIR/Cargo.toml" --format-version 1 | python3 -c 'import sys,json,os; pkgs=json.load(sys.stdin)["packages"]; p=[x["manifest_path"] for x in pkgs if x["name"]=="chaos"][0]; print(os.path.join(os.path.dirname(p),"pvh.ld"))')"
 echo "[1/4] Building chaOS-kv (release, PVH ELF with l2-fabric) and kv-client..."
-RUSTC_WRAPPER="" RUSTFLAGS="-C link-arg=-T${ROOT_DIR}/crates/unikernel/pvh.ld -C relocation-model=static -C llvm-args=-align-all-functions=5" \
+RUSTC_WRAPPER="" RUSTFLAGS="-C link-arg=-T${PVH_LD} -C relocation-model=static -C llvm-args=-align-all-functions=5" \
     cargo build \
         --release \
         --manifest-path "$ROOT_DIR/Cargo.toml" \

@@ -23,8 +23,9 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "chaos"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#a5a3f45c631ab1b0d784f2c87a3a6e64f721669f"
+source = "git+https://github.com/sub-net/chaOS#db28ecdad89b9585cd7fe064352dfdd5658970fe"
 dependencies = [
+ "chaos-crc32",
  "chaos-dma",
  "chaos-pci",
  "linked_list_allocator",
@@ -33,9 +34,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "chaos-crc32"
+version = "0.1.0"
+source = "git+https://github.com/sub-net/chaOS#db28ecdad89b9585cd7fe064352dfdd5658970fe"
+
+[[package]]
 name = "chaos-dma"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#a5a3f45c631ab1b0d784f2c87a3a6e64f721669f"
+source = "git+https://github.com/sub-net/chaOS#db28ecdad89b9585cd7fe064352dfdd5658970fe"
 
 [[package]]
 name = "chaos-kv"
@@ -48,7 +54,7 @@ dependencies = [
 [[package]]
 name = "chaos-pci"
 version = "0.1.0"
-source = "git+https://github.com/sub-net/chaOS#a5a3f45c631ab1b0d784f2c87a3a6e64f721669f"
+source = "git+https://github.com/sub-net/chaOS#db28ecdad89b9585cd7fe064352dfdd5658970fe"
 
 [[package]]
 name = "defmt"
@@ -119,6 +125,9 @@ dependencies = [
 [[package]]
 name = "kv-engine"
 version = "0.1.0"
+dependencies = [
+ "chaos-crc32",
+]
 
 [[package]]
 name = "linked_list_allocator"

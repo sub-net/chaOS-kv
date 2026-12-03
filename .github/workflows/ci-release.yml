@@ -44,7 +44,8 @@ jobs:
         run: |
           mkdir -p dist
           ./scripts/make-esp-image.sh --out dist/chaos-kv-esp.img
-          RUSTFLAGS="-C link-arg=-Tcrates/unikernel/pvh.ld -C relocation-model=static -C llvm-args=-align-all-functions=5" \
+          PVH_LD="$(cargo metadata --locked --format-version 1 | python3 -c 'import sys,json,os; pkgs=json.load(sys.stdin)["packages"]; p=[x["manifest_path"] for x in pkgs if x["name"]=="chaos"][0]; print(os.path.join(os.path.dirname(p),"pvh.ld"))')"
+          RUSTFLAGS="-C link-arg=-T${PVH_LD} -C relocation-model=static -C llvm-args=-align-all-functions=5" \
             cargo build --release --locked -p chaos-kv \
               --target x86_64-unknown-none --no-default-features --features pvh
           cargo build --release --locked -p kv-client --target x86_64-unknown-linux-musl

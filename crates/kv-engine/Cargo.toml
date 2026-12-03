@@ -6,3 +6,4 @@ license.workspace = true
 description = "no_std RESP2 key-value store engine with crash-safe NVDIMM WAL and IPv6 cmdline parser"
 
 [dependencies]
+chaos-crc32.workspace = true
