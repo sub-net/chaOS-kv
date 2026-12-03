@@ -22,7 +22,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "[1/4] Building chaOS-kv (release, PVH ELF with l2-fabric) and kv-client..."
-RUSTC_WRAPPER="" RUSTFLAGS="-C link-arg=-T${ROOT_DIR}/crates/unikernel/pvh.ld -C relocation-model=static -C code-model=small" \
+RUSTC_WRAPPER="" RUSTFLAGS="-C link-arg=-T${ROOT_DIR}/crates/unikernel/pvh.ld -C relocation-model=static -C llvm-args=-align-all-functions=5" \
     cargo build \
         --release \
         --manifest-path "$ROOT_DIR/Cargo.toml" \

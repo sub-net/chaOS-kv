@@ -11,7 +11,10 @@ pub mod store;
 pub mod wal;
 
 pub use config::{NetConfig, Role, parse_cmdline};
-pub use resp::{ExecAction, ParseResult, ServerInfo, exec_command, parse_command};
+pub use resp::{
+    ArgBuf, ExecAction, ParseResult, ParseStatus, ServerInfo, exec_command, parse_command,
+    parse_command_into,
+};
 pub use store::{KvStore, SetMode, SetOutcome};
 pub use wal::{
     MSG_REPL_OP, NvdimmWal, ReplayStats, apply_repl_payload, encode_repl_del, encode_repl_flush,

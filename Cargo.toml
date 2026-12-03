@@ -20,3 +20,9 @@ license = "MIT"
 chaos = { git = "https://github.com/sub-net/chaOS", default-features = false, features = ["serial", "acpi", "alloc", "time", "rng", "idt", "nvdimm", "pci", "dma", "ipv6", "l2-fabric"] }
 kv-engine = { path = "crates/kv-engine" }
 smoltcp = { version = "0.13", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

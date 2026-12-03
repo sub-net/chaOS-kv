@@ -19,8 +19,8 @@ use chaos::ipv6::smoltcp::socket::tcp::{self, State as TcpState};
 use chaos::ipv6::smoltcp::wire::Ipv6Address;
 use chaos::{BootContext, Module, kprintln};
 use kv_engine::{
-    ExecAction, KvStore, MSG_REPL_OP, NvdimmWal, ParseResult, Role, ServerInfo, apply_repl_payload,
-    exec_command, parse_cmdline, parse_command,
+    ArgBuf, ExecAction, KvStore, MSG_REPL_OP, NvdimmWal, ParseStatus, Role, ServerInfo,
+    apply_repl_payload, exec_command, parse_cmdline, parse_command_into,
 };
 
 const MAX_CONNS: usize = 16;
@@ -223,14 +223,22 @@ impl Module for ChaosKvModule {
                 }
 
                 if !c.rx_buf.is_empty() && !c.closing {
-                    let (heap_used_bytes, heap_free_bytes) =
-                        chaos::heap::stats().unwrap_or((0, 0));
+                    let mut arg_buf = ArgBuf::default();
                     let mut consumed_total = 0usize;
+                    let mut l2_sent_any = false;
                     while consumed_total < c.rx_buf.len() {
-                        match parse_command(&c.rx_buf[consumed_total..]) {
-                            ParseResult::Command { args, consumed } => {
+                        match parse_command_into(&c.rx_buf[consumed_total..], &mut arg_buf) {
+                            ParseStatus::Command { argc, consumed } => {
+                                let args = arg_buf.as_slice(argc);
                                 did_work = true;
                                 ops_total += 1;
+                                let is_info =
+                                    !args.is_empty() && args[0].eq_ignore_ascii_case(b"INFO");
+                                let (heap_used_bytes, heap_free_bytes) = if is_info {
+                                    chaos::heap::stats().unwrap_or((0, 0))
+                                } else {
+                                    (0, 0)
+                                };
                                 let (l2_attached, l2_tx_frames, l2_rx_frames) = match l2.as_ref() {
                                     Some(f) => (true, f.tx_frames(), f.rx_frames()),
                                     None => (false, 0, 0),
@@ -254,31 +262,41 @@ impl Module for ChaosKvModule {
                                     l2_tx_frames,
                                     l2_rx_frames,
                                     l2_replicated_ops,
-                                    rx_irq_armed: net.rx_irq_capable()
+                                    rx_irq_armed: is_info
+                                        && net.rx_irq_capable()
                                         && l2.as_ref().is_none_or(|f| f.rx_irq_capable()),
-                                    lapic_wakeups: chaos::idt::lapic_wakeups(),
-                                    irq_wakeups: chaos::idt::irq_wakeups(),
+                                    lapic_wakeups: if is_info {
+                                        chaos::idt::lapic_wakeups()
+                                    } else {
+                                        0
+                                    },
+                                    irq_wakeups: if is_info {
+                                        chaos::idt::irq_wakeups()
+                                    } else {
+                                        0
+                                    },
                                 };
                                 repl_queue.clear();
                                 let act = exec_command(
                                     &mut store,
                                     wal.as_mut(),
-                                    &args,
+                                    args,
                                     t_ms,
                                     &info,
                                     &mut c.tx_buf,
                                     &mut repl_queue,
                                 );
-                                // Primary broadcasts mutations immediately over raw L2 0x88B5.
+                                // Primary queues replicated mutations and rings one TX doorbell per batch.
                                 if net_cfg.role == Role::Primary
                                     && let Some(ref mut fabric) = l2
                                 {
                                     for pkt in &repl_queue {
                                         if fabric
-                                            .broadcast(net_cfg.cluster_id, MSG_REPL_OP, pkt)
+                                            .broadcast_queued(net_cfg.cluster_id, MSG_REPL_OP, pkt)
                                             .is_some()
                                         {
                                             l2_replicated_ops = l2_replicated_ops.saturating_add(1);
+                                            l2_sent_any = true;
                                         }
                                     }
                                 }
@@ -288,14 +306,19 @@ impl Module for ChaosKvModule {
                                     break;
                                 }
                             }
-                            ParseResult::Incomplete => break,
-                            ParseResult::Error(msg) => {
+                            ParseStatus::Incomplete => break,
+                            ParseStatus::Error(msg) => {
                                 kv_engine::resp::write_err(&mut c.tx_buf, msg);
                                 c.closing = true;
                                 consumed_total = c.rx_buf.len();
                                 break;
                             }
                         }
+                    }
+                    if l2_sent_any
+                        && let Some(ref fabric) = l2
+                    {
+                        fabric.flush_tx();
                     }
                     if consumed_total > 0 {
                         c.rx_buf.drain(..consumed_total);

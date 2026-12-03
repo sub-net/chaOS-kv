@@ -19,6 +19,35 @@ pub enum ParseResult<'a> {
     Error(&'static str),
 }
 
+/// Zero-allocation parsed RESP2 / inline command outcome backed by a fixed stack buffer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParseStatus {
+    Command { argc: usize, consumed: usize },
+    Incomplete,
+    Error(&'static str),
+}
+
+/// Stack-allocated argument slice table (`MAX_BULK_ARGS` = 64) for zero-alloc parsing.
+pub struct ArgBuf<'a> {
+    items: [&'a [u8]; MAX_BULK_ARGS],
+}
+
+impl<'a> Default for ArgBuf<'a> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            items: [&[]; MAX_BULK_ARGS],
+        }
+    }
+}
+
+impl<'a> ArgBuf<'a> {
+    #[inline]
+    pub fn as_slice(&self, argc: usize) -> &[&'a [u8]] {
+        &self.items[..argc]
+    }
+}
+
 /// Post-command connection action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecAction {
@@ -52,92 +81,135 @@ pub struct ServerInfo<'a> {
     pub irq_wakeups: u64,
 }
 
-/// Parse a single RESP2 multibulk (`*N\r\n$L\r\n...`) or inline (`PING\r\n`) command.
-pub fn parse_command(buf: &[u8]) -> ParseResult<'_> {
+/// Parse a single RESP2 multibulk (`*N\r\n$L\r\n...`) or inline (`PING\r\n`) command into `out`
+/// with zero heap allocations.
+#[inline]
+pub fn parse_command_into<'a>(buf: &'a [u8], out: &mut ArgBuf<'a>) -> ParseStatus {
     if buf.is_empty() {
-        return ParseResult::Incomplete;
+        return ParseStatus::Incomplete;
     }
     if buf[0] == b'*' {
-        parse_multibulk(buf)
+        parse_multibulk_into(buf, out)
     } else {
-        parse_inline(buf)
+        parse_inline_into(buf, out)
     }
 }
 
-fn find_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\r\n")
+/// Parse a single RESP2 multibulk (`*N\r\n$L\r\n...`) or inline (`PING\r\n`) command.
+pub fn parse_command(buf: &[u8]) -> ParseResult<'_> {
+    let mut arg_buf = ArgBuf::default();
+    match parse_command_into(buf, &mut arg_buf) {
+        ParseStatus::Command { argc, consumed } => ParseResult::Command {
+            args: arg_buf.as_slice(argc).to_vec(),
+            consumed,
+        },
+        ParseStatus::Incomplete => ParseResult::Incomplete,
+        ParseStatus::Error(e) => ParseResult::Error(e),
+    }
 }
 
-fn parse_multibulk(buf: &[u8]) -> ParseResult<'_> {
+#[inline]
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    let limit = buf.len().saturating_sub(1);
+    while i < limit {
+        if buf[i] == b'\r' && buf[i + 1] == b'\n' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn parse_usize_ascii(b: &[u8]) -> Option<usize> {
+    if b.is_empty() {
+        return None;
+    }
+    let mut val = 0usize;
+    for &c in b {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(d as usize)?;
+    }
+    Some(val)
+}
+
+#[inline]
+fn parse_isize_ascii(b: &[u8]) -> Option<isize> {
+    if b.is_empty() {
+        return None;
+    }
+    if b[0] == b'-' {
+        let u = parse_usize_ascii(&b[1..])?;
+        (u as isize).checked_neg()
+    } else {
+        let u = parse_usize_ascii(b)?;
+        isize::try_from(u).ok()
+    }
+}
+
+fn parse_multibulk_into<'a>(buf: &'a [u8], out: &mut ArgBuf<'a>) -> ParseStatus {
     let Some(first_end) = find_crlf(buf) else {
-        return ParseResult::Incomplete;
+        return ParseStatus::Incomplete;
     };
-    let count_str = match core::str::from_utf8(&buf[1..first_end]) {
-        Ok(s) => s,
-        Err(_) => return ParseResult::Error("invalid multibulk count"),
-    };
-    let count: isize = match count_str.parse() {
-        Ok(n) => n,
-        Err(_) => return ParseResult::Error("invalid multibulk count"),
+    let Some(count) = parse_isize_ascii(&buf[1..first_end]) else {
+        return ParseStatus::Error("invalid multibulk count");
     };
     if count <= 0 {
-        return ParseResult::Command {
-            args: Vec::new(),
+        return ParseStatus::Command {
+            argc: 0,
             consumed: first_end + 2,
         };
     }
     let count = count as usize;
     if count > MAX_BULK_ARGS {
-        return ParseResult::Error("too many command arguments");
+        return ParseStatus::Error("too many command arguments");
     }
 
     let mut pos = first_end + 2;
-    let mut args = Vec::with_capacity(count);
-    for _ in 0..count {
+    for slot in &mut out.items[..count] {
         if pos >= buf.len() {
-            return ParseResult::Incomplete;
+            return ParseStatus::Incomplete;
         }
         if buf[pos] != b'$' {
-            return ParseResult::Error("expected '$' bulk string");
+            return ParseStatus::Error("expected '$' bulk string");
         }
         let Some(len_rel) = find_crlf(&buf[pos..]) else {
-            return ParseResult::Incomplete;
+            return ParseStatus::Incomplete;
         };
-        let len_str = match core::str::from_utf8(&buf[pos + 1..pos + len_rel]) {
-            Ok(s) => s,
-            Err(_) => return ParseResult::Error("invalid bulk length"),
-        };
-        let len: usize = match len_str.parse() {
-            Ok(n) => n,
-            Err(_) => return ParseResult::Error("invalid bulk length"),
+        let Some(len) = parse_usize_ascii(&buf[pos + 1..pos + len_rel]) else {
+            return ParseStatus::Error("invalid bulk length");
         };
         if len > MAX_BULK_LEN {
-            return ParseResult::Error("bulk string exceeds 512 KiB limit");
+            return ParseStatus::Error("bulk string exceeds 512 KiB limit");
         }
         let data_start = pos + len_rel + 2;
         let data_end = data_start + len;
         if buf.len() < data_end + 2 {
-            return ParseResult::Incomplete;
+            return ParseStatus::Incomplete;
         }
-        if &buf[data_end..data_end + 2] != b"\r\n" {
-            return ParseResult::Error("missing CRLF after bulk payload");
+        if buf[data_end] != b'\r' || buf[data_end + 1] != b'\n' {
+            return ParseStatus::Error("missing CRLF after bulk payload");
         }
-        args.push(&buf[data_start..data_end]);
+        *slot = &buf[data_start..data_end];
         pos = data_end + 2;
     }
 
-    ParseResult::Command {
-        args,
+    ParseStatus::Command {
+        argc: count,
         consumed: pos,
     }
 }
 
-fn parse_inline(buf: &[u8]) -> ParseResult<'_> {
+fn parse_inline_into<'a>(buf: &'a [u8], out: &mut ArgBuf<'a>) -> ParseStatus {
     let Some(nl) = buf.iter().position(|&b| b == b'\n') else {
         if buf.len() > 4096 {
-            return ParseResult::Error("inline command too long");
+            return ParseStatus::Error("inline command too long");
         }
-        return ParseResult::Incomplete;
+        return ParseStatus::Incomplete;
     };
     let line_end = if nl > 0 && buf[nl - 1] == b'\r' {
         nl - 1
@@ -145,7 +217,7 @@ fn parse_inline(buf: &[u8]) -> ParseResult<'_> {
         nl
     };
     let line = &buf[..line_end];
-    let mut args = Vec::new();
+    let mut argc = 0usize;
     let mut i = 0;
     while i < line.len() {
         while i < line.len() && (line[i] == b' ' || line[i] == b'\t') {
@@ -158,10 +230,14 @@ fn parse_inline(buf: &[u8]) -> ParseResult<'_> {
         while i < line.len() && line[i] != b' ' && line[i] != b'\t' {
             i += 1;
         }
-        args.push(&line[start..i]);
+        if argc >= MAX_BULK_ARGS {
+            return ParseStatus::Error("too many command arguments");
+        }
+        out.items[argc] = &line[start..i];
+        argc += 1;
     }
-    ParseResult::Command {
-        args,
+    ParseStatus::Command {
+        argc,
         consumed: nl + 1,
     }
 }
@@ -226,10 +302,15 @@ pub fn exec_command(
         b"GET" => {
             if args.len() != 2 {
                 write_err(out, "ERR wrong number of arguments for 'get'");
-            } else if let Some(val) = store.get(args[1], now_ms) {
-                write_bulk(out, val);
             } else {
-                out.extend_from_slice(b"$-1\r\n");
+                match store.get_checked(args[1], now_ms) {
+                    Some(Ok(val)) => write_bulk(out, val),
+                    Some(Err(())) => {
+                        store.del(args[1], now_ms);
+                        out.extend_from_slice(b"$-1\r\n");
+                    }
+                    None => out.extend_from_slice(b"$-1\r\n"),
+                }
             }
         }
         b"MGET" => {
@@ -238,10 +319,13 @@ pub fn exec_command(
             } else {
                 write_array_header(out, args.len() - 1);
                 for &k in &args[1..] {
-                    if let Some(val) = store.get(k, now_ms) {
-                        write_bulk(out, val);
-                    } else {
-                        out.extend_from_slice(b"$-1\r\n");
+                    match store.get_checked(k, now_ms) {
+                        Some(Ok(val)) => write_bulk(out, val),
+                        Some(Err(())) => {
+                            store.del(k, now_ms);
+                            out.extend_from_slice(b"$-1\r\n");
+                        }
+                        None => out.extend_from_slice(b"$-1\r\n"),
                     }
                 }
             }
@@ -287,12 +371,15 @@ pub fn exec_command(
                 if bad_opt {
                     write_err(out, "ERR syntax error in SET options");
                 } else {
-                    match store.set(args[1].to_vec(), args[2].to_vec(), ttl_ms, mode, now_ms) {
+                    match store.set_slice(args[1], args[2], ttl_ms, mode, now_ms) {
                         SetOutcome::Written => {
                             if let Some(w) = wal.as_deref_mut() {
                                 let _ = w.log_set(store, args[1], args[2], ttl_ms, now_ms);
                             }
-                            if let Some(pkt) = encode_repl_set(args[1], args[2], ttl_ms) {
+                            if info.l2_attached
+                                && info.role == Role::Primary
+                                && let Some(pkt) = encode_repl_set(args[1], args[2], ttl_ms)
+                            {
                                 repl_out.push(pkt);
                             }
                             out.extend_from_slice(b"+OK\r\n");
@@ -315,7 +402,10 @@ pub fn exec_command(
                         if let Some(w) = wal.as_deref_mut() {
                             let _ = w.log_del(store, k, now_ms);
                         }
-                        if let Some(pkt) = encode_repl_del(k) {
+                        if info.l2_attached
+                            && info.role == Role::Primary
+                            && let Some(pkt) = encode_repl_del(k)
+                        {
                             repl_out.push(pkt);
                         }
                     }
@@ -407,7 +497,10 @@ pub fn exec_command(
                     if let Some(w) = wal.as_deref_mut() {
                         let _ = w.log_set(store, args[1], &encoded, rem_ttl, now_ms);
                     }
-                    if let Some(pkt) = encode_repl_set(args[1], &encoded, rem_ttl) {
+                    if info.l2_attached
+                        && info.role == Role::Primary
+                        && let Some(pkt) = encode_repl_set(args[1], &encoded, rem_ttl)
+                    {
                         repl_out.push(pkt);
                     }
                     write_int(out, val);
@@ -425,15 +518,15 @@ pub fn exec_command(
             } else {
                 b""
             };
-            let matched: Vec<Vec<u8>> = store
+            let matched: Vec<&[u8]> = store
                 .live_entries(now_ms)
                 .filter(|(k, _, _)| k.starts_with(prefix))
                 .take(MAX_KEYS_RETURNED)
-                .map(|(k, _, _)| k.to_vec())
+                .map(|(k, _, _)| k)
                 .collect();
             write_array_header(out, matched.len());
             for k in matched {
-                write_bulk(out, &k);
+                write_bulk(out, k);
             }
         }
         b"FLUSHDB" | b"FLUSHALL" => {
@@ -496,33 +589,101 @@ pub fn exec_command(
     ExecAction::Continue
 }
 
+#[inline]
 fn parse_u64(b: &[u8]) -> Option<u64> {
-    core::str::from_utf8(b).ok()?.parse::<u64>().ok()
+    if b.is_empty() {
+        return None;
+    }
+    let mut val = 0u64;
+    for &c in b {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(d as u64)?;
+    }
+    Some(val)
 }
 
+#[inline]
 fn parse_i64(b: &[u8]) -> Option<i64> {
-    core::str::from_utf8(b).ok()?.parse::<i64>().ok()
+    if b.is_empty() {
+        return None;
+    }
+    if b[0] == b'-' {
+        let u = parse_u64(&b[1..])?;
+        if u == (i64::MAX as u64) + 1 {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(u).ok().map(|n| -n)
+        }
+    } else {
+        let u = parse_u64(b)?;
+        i64::try_from(u).ok()
+    }
 }
 
+#[inline]
+fn write_prefixed_u64(out: &mut Vec<u8>, prefix: u8, mut n: u64) {
+    let mut buf = [0u8; 24];
+    let mut i = buf.len();
+    buf[i - 1] = b'\n';
+    buf[i - 2] = b'\r';
+    i -= 2;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    i -= 1;
+    buf[i] = prefix;
+    out.extend_from_slice(&buf[i..]);
+}
+
+#[inline]
 pub fn write_bulk(out: &mut Vec<u8>, data: &[u8]) {
-    let hdr = format!("${}\r\n", data.len());
-    out.extend_from_slice(hdr.as_bytes());
+    write_prefixed_u64(out, b'$', data.len() as u64);
     out.extend_from_slice(data);
     out.extend_from_slice(b"\r\n");
 }
 
+#[inline]
 pub fn write_int(out: &mut Vec<u8>, n: i64) {
-    let line = format!(":{n}\r\n");
-    out.extend_from_slice(line.as_bytes());
+    let mut buf = [0u8; 24];
+    let mut i = buf.len();
+    buf[i - 1] = b'\n';
+    buf[i - 2] = b'\r';
+    i -= 2;
+    let neg = n < 0;
+    let mut u = n.unsigned_abs();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    i -= 1;
+    buf[i] = b':';
+    out.extend_from_slice(&buf[i..]);
 }
 
+#[inline]
 pub fn write_array_header(out: &mut Vec<u8>, len: usize) {
-    let line = format!("*{len}\r\n");
-    out.extend_from_slice(line.as_bytes());
+    write_prefixed_u64(out, b'*', len as u64);
 }
 
+#[inline]
 pub fn write_err(out: &mut Vec<u8>, msg: &str) {
-    out.extend_from_slice(b"-");
+    out.push(b'-');
     out.extend_from_slice(msg.as_bytes());
     out.extend_from_slice(b"\r\n");
 }
