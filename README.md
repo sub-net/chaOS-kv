@@ -1,6 +1,6 @@
 # chaOS-kv
 
-Ring-0 IPv6 RESP2 (Redis-compatible) in-memory and NVDIMM-persistent key-value store built on [chaOS](https://github.com/sub-net/chaOS).
+Ring-0 IPv6 RESP2 (Redis-compatible) in-memory and NVDIMM-persistent key-value store built on [chaOS](https://git.exil.es/chaos/chaOS).
 
 - **Boot time:** ~55–65 ms cold VM boot via direct x86_64 PVH ELF (`-kernel chaos-kv-pvh.elf`, 1 GiB huge pages); UEFI `BOOTX64.EFI` + 68 MiB GPT ESP image also built for OVMF / HTTP6 boot.
 - **Networking:** IPv6-first VirtIO-net 1.0 (`smoltcp`, MTU 1500..=9000 jumbo frames), 16 concurrent pipelined TCP connections on port `6379`, runtime-configurable via `-append "ip=2001:db8:100::20/64 port=6379 gw=2001:db8:100::1"`.
