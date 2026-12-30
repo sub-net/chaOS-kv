@@ -2,7 +2,7 @@
 name = "chaos-kv"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "chaOS Ring-0 IPv6 RESP2 in-memory and NVDIMM-persistent KV appliance"
 
 [[bin]]

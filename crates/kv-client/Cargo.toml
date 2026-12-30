@@ -2,7 +2,7 @@
 name = "kv-client"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Host IPv6 RESP2 client and QEMU dgram test/benchmark harness for chaOS-kv"
 
 [dependencies]
