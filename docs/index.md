@@ -48,3 +48,5 @@ redis-cli -h 2001:db8:100::20 -p 6379 SET hello world EX 300
 redis-cli -h 2001:db8:100::20 -p 6379 INFO
 kv-client --tcp '[2001:db8:100::20]:6379' 1000
 ```
+
+See [chaOS-kv Storage, WAL, and Replication](/chaos/kv-wal-and-replication) for the 64-byte SWAR bucket layout, `CHKVWAL1` WAL records, and raw Layer-2 `0x88B5` replication details.
