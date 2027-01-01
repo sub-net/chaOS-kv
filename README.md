@@ -47,6 +47,6 @@ args: -machine q35,nvdimm=on,sata=off,hpet=off,graphics=off -cpu host,host-phys-
 
 ## License
 
-MIT (see `LICENSE`).
+MITNC-1.1 (see `LICENSE`).
 
 > **Contributing:** Development happens on [git.exil.es](https://git.exil.es) (GitHub is a mirror). If you want to contribute to this project, email **florian.berthold@sub-net.at** to request a `git.exil.es` account.
